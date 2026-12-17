@@ -10,7 +10,14 @@ Apple Silicon Macs. A single [ARM64 assembly file](neondojo.s) draws every
 frame and synthesizes the stereo soundtrack. Even the lettering is made
 from line segments. Playback needs no external images, fonts, or audio files.
 
-[Build and play](#build-and-play) · [Export an MP4](#export-an-mp4) · [Developer guide](DEVELOPER.md)
+[**NeonDojo v1.0.0**](https://github.com/HendrikReh/neondojo-intro/releases/tag/v1.0.0) · [Build and play](#build-and-play) · [Export an MP4](#export-an-mp4) · [Developer guide](DEVELOPER.md)
+
+## Downloads
+
+- [Apple Silicon executable](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/neondojo_intro) · 51,216 bytes · targets macOS 14 or later
+- [Full intro as MP4](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/NeonDojo-Retina.mp4) · 35.2 MiB · 720p at 60 fps with stereo audio
+
+The [release notes](https://github.com/HendrikReh/neondojo-intro/releases/tag/v1.0.0) include launch instructions and SHA-256 checksums.
 
 ## Screenshots
 
