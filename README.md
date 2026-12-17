@@ -17,7 +17,38 @@ from line segments. Playback needs no external images, fonts, or audio files.
 - [Apple Silicon executable](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/neondojo_intro) · 51,216 bytes · targets macOS 14 or later
 - [Full intro as MP4](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/NeonDojo-Retina.mp4) · 35.2 MiB · 720p at 60 fps with stereo audio
 
-The [release notes](https://github.com/HendrikReh/neondojo-intro/releases/tag/v1.0.0) include launch instructions and SHA-256 checksums.
+### Run the downloaded executable
+
+In Terminal, switch to the folder containing `neondojo_intro`. If you saved it
+in Downloads, run `cd ~/Downloads`. Then verify the v1.0.0 checksum.
+
+```sh
+echo '414eccb9a4b92f5f15ff083b7f7e823a4f0637698ec83fd23110464c5dc1e28a  neondojo_intro' | shasum -a 256 -c -
+```
+
+Continue only if you trust the source and see `neondojo_intro: OK`.
+
+```sh
+chmod +x ./neondojo_intro
+./neondojo_intro
+```
+
+### If macOS Gatekeeper blocks the first launch
+
+The executable has an ad hoc signature and Apple hasn’t notarized it.
+Use [Apple’s per-file exception](https://support.apple.com/en-us/102445)
+only if macOS can’t verify the developer or check the file for malware.
+**Stop if macOS detects malware, reports damage, or says the file will harm your Mac.**
+
+1. Dismiss the alert without moving the file to the Trash.
+2. Within an hour, open **System Settings → Privacy & Security** and scroll
+   to **Security**.
+3. Next to `neondojo_intro`, choose **Open Anyway**. On some macOS versions,
+   click **Open** first. Confirm the prompt and authenticate if asked.
+4. If the intro doesn’t start, run `./neondojo_intro` again in Terminal.
+
+If **Open Anyway** is unavailable, you can [build from source](#build-and-play)
+or watch the MP4.
 
 ## Screenshots
 
