@@ -14,25 +14,22 @@ from line segments. Playback needs no external images, fonts, or audio files.
 
 ## Downloads
 
-- [**Apple Silicon executable (ZIP)**](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/neondojo_intro.zip) · 12.1 KiB · macOS 14 or later · recommended
-- [Uncompressed executable](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/neondojo_intro) · 51,216 bytes
+- [**Apple Silicon executable (ZIP)**](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/neondojo_intro.zip) · 12.1 KiB · macOS 14 or later
 - [Full intro as MP4](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/NeonDojo-Retina.mp4) · 35.2 MiB · 720p at 60 fps with stereo audio
 
 ### Run the downloaded executable
 
-If you chose the ZIP, double-click `neondojo_intro.zip` in Finder unless
-your browser already extracted it. The ZIP preserves execute permissions.
+Double-click `neondojo_intro.zip` in Finder unless your browser already
+extracted it. The ZIP preserves execute permissions.
 
 In Terminal, switch to the folder containing `neondojo_intro` (for example,
-`cd ~/Downloads`). For either download, check the executable’s SHA-256 checksum.
+`cd ~/Downloads`). Check the extracted executable’s SHA-256 checksum.
 
 ```sh
 echo '414eccb9a4b92f5f15ff083b7f7e823a4f0637698ec83fd23110464c5dc1e28a  neondojo_intro' | shasum -a 256 -c -
 ```
 
-Continue only if you trust the source and see `neondojo_intro: OK`.
-If you chose the **uncompressed executable**, run `chmod +x ./neondojo_intro`
-once. Then start the intro.
+Run the intro only if you trust the source and see `neondojo_intro: OK`.
 
 ```sh
 ./neondojo_intro
