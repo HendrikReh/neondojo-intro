@@ -2,8 +2,11 @@
 // All assets are procedural. The only direct dependencies are the macOS
 // presentation frameworks and the Objective-C runtime (see build.sh).
 
-.equ WIDTH,            640
-.equ HEIGHT,           360
+// Render at two samples per design point on each axis. Loop bounds are
+// pixels. SCVTF with one fractional bit maps pixels to design coordinates.
+.equ SCALE,            2
+.equ WIDTH,            640 * SCALE
+.equ HEIGHT,           360 * SCALE
 .equ PIXELS,           WIDTH * HEIGHT
 .equ FB_BYTES,         PIXELS * 4       // BGRA8
 .equ PPM_BYTES,        PIXELS * 3       // RGB24, excluding header
@@ -14,6 +17,7 @@
 
 .equ DURATION,         40               // seconds
 .equ FPS,              60
+.equ VERIFY_COUNT,     7
 .equ TOTAL_FRAMES,     DURATION * FPS
 .equ SAMPLE_RATE,      48000
 .equ TOTAL_SAMPLES,    DURATION * SAMPLE_RATE
@@ -24,19 +28,31 @@
 .equ AQ_BUF_BYTES,     4096 * PCM_STRIDE
 .equ USEC_PER_SEC,     1000000
 
-// Single 16 MiB anonymous mmap arena layout (base kept in x28)
-.equ ARENA_SIZE,     0x01000000      // 16 MiB
-.equ OFF_FB0,        0x000000        // 921,600 B  (BGRA8 buffer 0)
-.equ OFF_FB1,        0x0F0000        // 921,600 B  (BGRA8 buffer 1)
-.equ OFF_HDR,        0x1E0000        // 3,686,400 B (640x360x4 float HDR)
-.equ OFF_BLOOMA,     0x570000        // 230,400 B  (160x90x4 float bloom A)
-.equ OFF_BLOOMB,     0x5B0000        // 230,400 B  (160x90x4 float bloom B)
-.equ OFF_SINLUT,     0x5F0000        // 16,384 B   (4096 float sin LUT)
-.equ OFF_DELAY,      0x600000        // 262,144 B  (32768 stereo float delay)
-.equ OFF_KICK,       0x640000        // Peak kick envelope, one float per frame
-.equ OFF_STARS,      0x650000        // Four floats per star or ember
-.equ OFF_STATE,      0x660000        // 16,384 B   (runtime state)
-.equ OFF_PCM,        0x680000        // 7,680,000 B (40s 48kHz stereo s16)
+// Single zeroed arena. Keep the frequently accessed offsets within ADD's
+// 12-bit page displacement. Only the PCM buffer needs a separate MOV.
+.equ ARENA_SIZE,     0x02000000      // 32 MiB
+.equ OFF_FB0,        0x000000
+.equ OFF_FB1,        0x390000
+.equ OFF_BLOOMA,     0x720000
+.equ OFF_BLOOMB,     0x810000
+.equ OFF_SINLUT,     0x900000        // 4096 floats
+.equ OFF_DELAY,      0x910000        // 32768 stereo float pairs
+.equ OFF_KICK,       0x950000        // one float per frame
+.equ OFF_STARS,      0x960000        // four floats per star or ember
+.equ OFF_STATE,      0x970000
+.equ OFF_RIDGES,     0x971000        // two floats per pixel column
+.equ OFF_HDR,        0x980000        // four floats per pixel
+.equ OFF_PCM,        0x1800000
+
+.if FB_BYTES > OFF_FB1 || OFF_FB1 + FB_BYTES > OFF_BLOOMA
+.error "Framebuffers overlap"
+.endif
+.if OFF_BLOOMA + BW * BH * 16 > OFF_BLOOMB || OFF_BLOOMB + BW * BH * 16 > OFF_SINLUT
+.error "Bloom buffers overlap"
+.endif
+.if OFF_HDR + PIXELS * 16 > OFF_PCM || OFF_PCM + PCM_BYTES > ARENA_SIZE
+.error "HDR or PCM exceeds its allocation"
+.endif
 
 // State struct offsets (relative to x28 + OFF_STATE)
 .equ ST_PCM_OFF,     0
@@ -56,6 +72,14 @@
 .equ ST_CLS_CATX,    112
 .equ ST_SEL_FLUSH,   120
 .equ ST_FB_FLIP,     128
+.equ ST_LARGE,       136             // --2x window in AppKit points
+
+// Keep in the same order as options.
+.equ MODE_LARGE,     1
+.equ MODE_VERIFY,    2
+.equ MODE_WAV,       3
+.equ MODE_FRAMES,    4
+.equ MODE_HELP,      5
 
 // Darwin ARM64 BSD syscalls
 .equ SYS_exit,       1
@@ -93,10 +117,48 @@
 _main:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp
-    // All paths terminate via SYS_exit. No caller state to restore.
-    mov     x19, x0                 // argc
+    // Modes are the one-based indices in options. No option plays normally.
+    mov     w19, #0
+    cmp     w0, #1
+    b.eq    .Lallocate
+    cmp     w0, #2
+    b.ne    .Lusage
+    ldr     x3, [x1, #8]
+    LEA     x4, options
+.Loption:
+    add     w19, w19, #1
+    mov     x5, x3
+.Lcompare:
+    ldrb    w6, [x4], #1
+    ldrb    w7, [x5], #1
+    cmp     w6, w7
+    b.ne    .Lskip_option
+    cbnz    w6, .Lcompare
+    cmp     w19, #MODE_HELP
+    b.ne    .Lallocate
+    b       .Lusage
+.Lskip_option:
+    cbz     w6, .Lnext_option
+    ldrb    w6, [x4], #1
+    b       .Lskip_option
+.Lnext_option:
+    ldrb    w6, [x4]
+    cbnz    w6, .Loption
+    mov     w19, #0
+.Lusage:
+    mov     x0, #2
+    LEA     x1, usage
+    LEA     x2, usage_end
+    sub     x2, x2, x1
+    mov     x16, #SYS_write
+    svc     #0x80
+    cmp     w19, #MODE_HELP
+    b.eq    .Lsuccess
+    mov     x0, #2
+    b       .Lexit
 
-    // Allocate 16 MiB anonymous arena via raw BSD mmap syscall
+.Lallocate:
+    // Allocate 32 MiB anonymous arena via raw BSD mmap syscall
     mov     x0, #0
     mov     x1, #ARENA_SIZE
     mov     x2, #3                  // PROT_READ | PROT_WRITE
@@ -118,13 +180,20 @@ _main:
     mrs     x0, cntvct_el0
     sub     x0, x0, x20             // synth ticks for run_verify_mode
 
-    // Any extra argument selects the headless export.
-    cmp     x19, #2
-    b.lt    .Lplay
+    cmp     w19, #MODE_FRAMES
+    b.eq    stream_frames
+    cmp     w19, #MODE_WAV
+    b.eq    .Lwav_only
+    cmp     w19, #MODE_VERIFY
+    b.ne    .Lplay
     bl      run_verify_mode
     b       .Lsuccess
-
+.Lwav_only:
+    bl      export_wav
+    b       .Lsuccess
 .Lplay:
+    add     x1, x28, #OFF_STATE
+    str     w19, [x1, #ST_LARGE]
     bl      mac_init_window
     bl      mac_init_audio
     bl      mac_run_loop
@@ -339,6 +408,7 @@ init_stars:
 .equ BASS_PHASE_B,      4
 .equ PAD_PHASES,        8
 .equ ARP_PHASE,         24
+.equ SNARE_PHASE,       28
 .equ KICK_PHASE,        32
 .equ LEAD_PHASE,        36
 .equ BASS_LP,           40
@@ -385,7 +455,8 @@ synth_render_all:
     str     w0, [sp, #NOISE_SEED]
 
     // The anonymous mapping starts zeroed, including the delay ring.
-    add     x19, x28, #OFF_PCM
+    mov     x19, #OFF_PCM
+    add     x19, x28, x19
     add     x20, x28, #OFF_DELAY
     add     x21, x28, #OFF_KICK
 
@@ -404,150 +475,85 @@ synth_render_all:
     // --- Step Trigger (every 6000 samples = 1/16 note at 120 BPM) ---
     cbnz    w23, .Lsynth_no_trigger
 
-    lsr     w0, w24, #4             // bar = step / 16 (0..19)
-    and     w1, w24, #15            // sub = step % 16 (0..15)
-    and     w2, w0, #3              // chord_idx = bar % 4 (0..3)
-
-    // Load chord pad frequency table pointer (4 floats per chord)
+    // Fetch the bar's chord and the current bit in each percussion/note mask.
+    lsr     w0, w24, #4
+    and     w1, w24, #15
+    LEA     x6, score
+    add     x6, x6, x0, lsl #4
+    mov     w7, #1
+    lsl     w7, w7, w1
+    ldrh    w2, [x6]
     LEA     x3, synth_chords
     add     x3, x3, x2, lsl #4
     str     x3, [sp, #PAD_CHORD]
 
-    // Raise the bass by one octave on odd sixteenths from bar 4.
-    LEA     x3, synth_bass_hz
-    ldr     s0, [x3, x2, lsl #2]
-    tst     w1, #1
-    b.eq    1f
-    cmp     w0, #4
-    b.lt    1f
-    fmov    s1, #2.0
-    fmul    s0, s0, s1              // octave up on off-16ths from bar 4
-1:  str     s0, [sp, #BASS_HZ]
-
-    // Trigger bass envelope (bars 0..16)
-    cmp     w0, #17
-    b.ge    2f
-    fmov    s0, #1.0
-    cmp     w0, #4
-    b.ge    3f
-    // Bars 0..3: trigger bass only on beats (sub % 4 == 0)
-    tst     w1, #3
-    b.ne    2f
-3:  str     s0, [sp, #BASS_ENV]
-2:
-    // Kick trigger
-    // Bars 0..2: beat 1 (sub==0); Bar 3: sub==0,8; Bars 4..16: 4-on-floor (sub%4==0)
-    cmp     w0, #17
-    b.ge    .Lkick_done
-    cmp     w0, #4
-    b.ge    .Lkick_4floor
-    cmp     w0, #3
-    b.eq    .Lkick_half
-    cbz     w1, .Lkick_fire
-    b       .Lkick_done
-.Lkick_half:
-    tst     w1, #7
-    b.eq    .Lkick_fire
-    b       .Lkick_done
-.Lkick_4floor:
-    tst     w1, #3
-    b.ne    .Lkick_done
-.Lkick_fire:
+    ldrh    w4, [x6, #2]            // kick
+    tst     w4, w7
+    b.eq    .Lsnare
     fmov    s0, #1.0
     str     s0, [sp, #KICK_ENV]
     str     wzr, [sp, #KICK_PHASE]
-.Lkick_done:
-
-    // Crash impact on Bar 12 beat 1 (t = 24.0s — NEONDOJO Hero Reveal)
-    // and lighter sweep at Bar 4 & Bar 8
-    cbnz    w1, .Lcrash_done
-    cmp     w0, #12
-    b.eq    .Lcrash_big
-    cmp     w0, #4
-    b.eq    .Lcrash_med
-    cmp     w0, #8
-    b.eq    .Lcrash_med
-    b       .Lcrash_done
-.Lcrash_big:
-    fmov    s0, #1.0
-    str     s0, [sp, #CRASH_ENV]
-    b       .Lcrash_done
-.Lcrash_med:
-    fmov    s0, #0.5
-    str     s0, [sp, #CRASH_ENV]
-.Lcrash_done:
-
-    // Snare and hats play only in bars 4..16.
-    cmp     w0, #4
-    b.lt    .Lhat_done
-    cmp     w0, #17
-    b.ge    .Lhat_done
-    // Snare on beats 2 and 4 (steps 4 and 12).
-    cmp     w1, #4
-    b.eq    .Lsnare_fire
-    cmp     w1, #12
-    b.ne    .Lsnare_done
-.Lsnare_fire:
+.Lsnare:
+    ldrh    w4, [x6, #4]
+    tst     w4, w7
+    b.eq    .Lhats
     fmov    s0, #1.0
     str     s0, [sp, #SNARE_ENV]
-.Lsnare_done:
-
-    // Hi-hat on every sixteenth, with an offbeat accent.
-    LDF     s0, k_0_35
+    str     wzr, [sp, #SNARE_PHASE]
+.Lhats:
+    ldrh    w4, [x6, #6]
+    tst     w4, w7
+    b.eq    .Lbass
     and     w4, w1, #3
-    cmp     w4, #2
-    b.ne    4f
-    LDF     s0, k_0_85
-4:  str     s0, [sp, #HAT_ENV]
-.Lhat_done:
-
-    // FM Arpeggio in bars 8..17 (and soft echo bar 17)
-    cmp     w0, #8
-    b.lt    .Larp_done
-    cmp     w0, #18
-    b.ge    .Larp_done
-    // Index arp note: [chord_idx * 4 + arp_pat[sub % 8]]
+    cmp     w4, #2                  // accent offbeats
+    fmov    s0, #0.3125
+    fmov    s1, #0.75
+    fcsel   s0, s1, s0, eq
+    str     s0, [sp, #HAT_ENV]
+.Lbass:
+    ldrh    w4, [x6, #8]
+    tst     w4, w7
+    b.eq    .Larp
+    LEA     x3, synth_bass_hz
+    ldr     s0, [x3, x2, lsl #2]
+    tbz     w1, #0, 1f
+    fadd    s0, s0, s0              // octave pickups on odd sixteenths
+1:  str     s0, [sp, #BASS_HZ]
+    fmov    s0, #1.0
+    str     s0, [sp, #BASS_ENV]
+.Larp:
+    ldrh    w4, [x6, #10]
+    tst     w4, w7
+    b.eq    .Llead
     LEA     x3, synth_arp_pat
-    and     w4, w1, #7
-    ldrb    w5, [x3, x4]            // 0..3
+    ldrb    w5, [x3, x1]
     ldr     x3, [sp, #PAD_CHORD]
     ldr     s0, [x3, x5, lsl #2]
-    fmov    s1, #2.0
-    fmul    s0, s0, s1              // 1 octave above pad
-    // Accent octave jump on sub == 6 or 14
-    cmp     w1, #6
-    b.eq    5f
-    cmp     w1, #14
-    b.ne    6f
-5:  fmul    s0, s0, s1
-6:  str     s0, [sp, #ARP_HZ]
-    fmov    s0, #1.0
-    cmp     w0, #17
-    b.lt    7f
-    fmov    s0, #0.5
-7:  str     s0, [sp, #ARP_ENV]
-.Larp_done:
-
-    // Hero Lead Melody in bars 12..16 (NEONDOJO Climax)
-    cmp     w0, #12
-    b.lt    .Llead_done
-    cmp     w0, #17
-    b.ge    .Llead_done
-    // Trigger on 8th notes (sub % 2 == 0) using 32-step melodic sequence
-    tst     w1, #1
-    b.ne    .Llead_done
-    sub     w4, w0, #12
-    and     w4, w4, #3              // 0..3
-    lsl     w4, w4, #3              // *8
-    add     w4, w4, w1, lsr #1      // 0..31
+    fadd    s0, s0, s0
+    str     s0, [sp, #ARP_HZ]
+    fmov    s0, #0.875
+    str     s0, [sp, #ARP_ENV]
+.Llead:
+    tbnz    w1, #0, .Laccent       // one melody slot per eighth note
+    ldrh    w4, [x6, #12]
+    cbz     w4, .Laccent
+    LEA     x3, lead_phrases
+    sub     w4, w4, #1
+    add     x3, x3, x4, lsl #3
+    lsr     w4, w1, #1
+    ldrb    w4, [x3, x4]
+    cbz     w4, .Laccent            // let the last note ring
     LEA     x3, synth_lead_hz
     ldr     s0, [x3, x4, lsl #2]
-    fcmp    s0, #0.0
-    b.le    .Llead_done
     str     s0, [sp, #LEAD_HZ]
     fmov    s0, #1.0
     str     s0, [sp, #LEAD_ENV]
-.Llead_done:
+.Laccent:
+    cbnz    w1, .Lsynth_no_trigger
+    ldrh    w4, [x6, #14]           // downbeat crash in quarter units
+    cbz     w4, .Lsynth_no_trigger
+    ucvtf   s0, w4, #2
+    str     s0, [sp, #CRASH_ENV]
 
 .Lsynth_no_trigger:
     // --- Per-Sample Synthesis ---
@@ -609,12 +615,21 @@ synth_render_all:
     LDF     s0, k_eps_env
     fcmp    s12, s0
     b.lt    .Lv_snare_skip
-    // LP filter on noise for snappy body
+    // Give the snare a short pitched body under the filtered noise.
+    ldr     s0, [sp, #SNARE_PHASE]
+    LDF     s1, k_180
+    fmadd   s0, s1, s8, s0
+    str     s0, [sp, #SNARE_PHASE]
+    bl      fast_sin_phase
+    fmul    s5, s0, s12
+    fmov    s2, #0.25
+    fmul    s5, s5, s2
     ldr     s1, [sp, #SNARE_LP]
     fsub    s2, s14, s1
     LDF     s3, k_0_35
     fmadd   s1, s2, s3, s1
     str     s1, [sp, #SNARE_LP]
+    fadd    s1, s1, s5
     fmul    s0, s1, s12
     LDF     s2, k_0_26
     fmul    s0, s0, s2
@@ -641,7 +656,7 @@ synth_render_all:
     str     s12, [sp, #HAT_ENV]
 .Lv_hat_skip:
 
-    // Crash impact (bars 4, 8, 12)
+    // High-passed cymbal accents at scene changes.
     ldr     s12, [sp, #CRASH_ENV]
     LDF     s0, k_eps_env
     fcmp    s12, s0
@@ -727,8 +742,10 @@ synth_render_all:
     str     s2, [x5, x4, lsl #2]
     fmov    s0, s2
     bl      fast_sin_phase
-    // Add warm 2nd harmonic (triangle-like sheen)
+    // Center the second harmonic around zero to avoid a DC offset.
     fmul    s1, s0, s0
+    fmov    s2, #0.5
+    fsub    s1, s1, s2
     LDF     s2, k_0_22
     fmadd   s0, s1, s2, s0
     // Spread stereo: even notes slightly L, odd notes slightly R
@@ -744,7 +761,7 @@ synth_render_all:
     add     w4, w4, #1
     cmp     w4, #4
     b.lt    .Lv_pad_loop
-    // Pad gain swells in Act 1, ducks slightly on kick, shines in Act 4/5
+    // Duck the pads on each kick and open up the mix for the last eight bars.
     ldr     s4, [sp, #KICK_ENV]
     LDF     s5, k_0_35
     fmov    s6, #1.0
@@ -783,8 +800,8 @@ synth_render_all:
     fmul    s0, s0, s6
     LDF     s1, k_0_16
     fmul    s0, s0, s1
-    // Pan arpeggio alternately by step
-    tst     w24, #1
+    // Pan the arpeggio in alternating eighth notes.
+    tst     w24, #2
     b.ne    1f
     fadd    s12, s12, s0
     fmov    s1, #0.5
@@ -798,7 +815,7 @@ synth_render_all:
     str     s6, [sp, #ARP_ENV]
 .Lv_arp_skip:
 
-    // --- VOICE 5B: HERO LEAD MELODY (Act 4, bars 12..16) ---
+    // --- VOICE 5B: two-harmonic lead with a short, rounded attack ---
     ldr     s6, [sp, #LEAD_ENV]
     LDF     s0, k_eps_env
     fcmp    s6, s0
@@ -817,8 +834,14 @@ synth_render_all:
     bl      fast_sin_phase
     LDF     s1, k_0_42
     fmadd   s7, s0, s1, s7
-    fmul    s7, s7, s6
-    LDF     s1, k_0_14
+    // Amplitude = env * (1 - env^16). Retriggers begin at zero.
+    fmul    s0, s6, s6
+    fmul    s0, s0, s0
+    fmul    s0, s0, s0
+    fmul    s0, s0, s0
+    fmsub   s0, s6, s0, s6
+    fmul    s7, s7, s0
+    LDF     s1, k_0_16
     fmul    s7, s7, s1
     fadd    s12, s12, s7
     fadd    s13, s13, s7
@@ -862,12 +885,12 @@ synth_render_all:
     LDF     s1, k_inv_24000
     fmul    s0, s0, s1
     b       2f
-1:  LOAD32  w1, 1761152             // fade starts at about 36.69 s
+1:  LOAD32  w1, (TOTAL_SAMPLES - 2 * SAMPLE_RATE)  // final bar
     cmp     w22, w1
     b.le    2f
     sub     w3, w26, w22
     scvtf   s0, w3
-    LDF     s1, k_inv_158848
+    LDF     s1, k_inv_96000
     fmul    s0, s0, s1
     fmov    s1, wzr
     fmaxnm  s0, s0, s1
@@ -955,13 +978,17 @@ render_frame:
     add     x2, x28, #OFF_KICK
     ldr     s9, [x2, w0, uxtw #2]
 
-    // The opening and finale share a horizon, stars and torii gate.
-    cmp     w0, #(8 * FPS)
+    // A cut on each three-bar downbeat, then two four-bar phrases.
+    cmp     w0, #(6 * FPS)
     b.lo    .Lopening
-    cmp     w0, #(16 * FPS)
+    cmp     w0, #(12 * FPS)
+    b.lo    .Lcrossing
+    cmp     w0, #(18 * FPS)
     b.lo    .Ltunnel
     cmp     w0, #(24 * FPS)
     b.lo    .Larena
+    cmp     w0, #(32 * FPS)
+    b.lo    .Lknot
     mov     w20, #1                 // midnight sky and small crest
     b       .Lhorizon
 .Lopening:
@@ -977,6 +1004,15 @@ render_frame:
     bl      pass_embers
     b       .Lpost_passes
 
+.Lcrossing:
+    bl      pass_crossing
+    bl      pass_stars
+    b       .Lpost_passes
+.Lknot:
+    bl      pass_knot
+    bl      pass_stars
+    bl      pass_embers
+    b       .Lpost_passes
 .Ltunnel:
     bl      pass_neon_tunnel
     bl      pass_tunnel_orbs
@@ -1002,7 +1038,7 @@ render_frame:
 
 // ============================================================================
 // PASS 1: CYBERPUNK HORIZON, SYNTHWAVE SUNSET SUN & PERSPECTIVE NEON GRID
-// pass_horizon_grid(w0 = mode: 0=Act1, 1=Act4/5)
+// pass_horizon_grid(w0 = mode: 0=sunrise, 1=title)
 // ============================================================================
 .p2align 2
 pass_horizon_grid:
@@ -1015,12 +1051,12 @@ pass_horizon_grid:
 
     add     x21, x28, #OFF_HDR
 
-    // Horizon row: Act 1 = 172, Act 4/5 = 204 (more sky room for NEONDOJO wordmark)
-    mov     w22, #172
+    // Horizon row: opening = 172, title = 204 (more sky room for NEONDOJO wordmark)
+    mov     w22, #(172 * SCALE)
     cbz     w20, 1f
-    mov     w22, #204
+    mov     w22, #(204 * SCALE)
 1:  // Sun center y (normalized ny where y=0 -> +1, y=360 -> -1)
-    // In Act 1 sun rises smoothly from horizon
+    // In opening sun rises smoothly from horizon
     LDF     s11, k_0_16             // sun_cy
     cbnz    w20, 2f
     LDF     s0, k_0_018
@@ -1028,11 +1064,11 @@ pass_horizon_grid:
     LDF     s1, k_0_04
     fadd    s11, s0, s1             // rises 0.04 -> 0.18
 2:
-    mov     w1, #0                  // y = 0..359
+    mov     w1, #0                  // pixel row
 .Lhg_row:
     // ny = (horizon_y - y) / 180.0 (positive above horizon, negative below)
     sub     w2, w22, w1
-    scvtf   s12, w2
+    scvtf   s12, w2, #1
     LDF     s0, k_inv_180
     fmul    s12, s12, s0            // s12 = ny_rel_horizon
 
@@ -1056,7 +1092,7 @@ pass_horizon_grid:
     LDF     s2, k_0_18
     fadd    s1, s1, s2              // R glow
     cbz     w20, 3f
-    LDF     s2, k_0_12              // slightly deeper indigo in Act 4/5
+    LDF     s2, k_0_12              // slightly deeper indigo in title
     fmov    s1, s2
 3:  fmadd   s14, s13, s1, s14
     LDF     s2, k_0_42
@@ -1089,12 +1125,12 @@ pass_horizon_grid:
     fmov    s1, #1.0
     fminnm  s18, s0, s1
 4:
-    // Per-pixel sky loop (x = 0..639)
+    // Per-pixel sky loop (pixel column)
     mov     w3, #0
     LDF     s19, k_inv_180          // aspect-correct pixel step (1/180)
     LDF     s20, k_neg320
 .Lhg_sky_x:
-    scvtf   s0, w3
+    scvtf   s0, w3, #1
     fadd    s0, s0, s20
     fmul    s21, s0, s19            // nx in [-1.777, +1.777]
 
@@ -1102,7 +1138,7 @@ pass_horizon_grid:
     fmov    s23, s15                // G
     fmov    s24, s16                // B
 
-    // Mode 0 (Act 1): Glowing Striped Synthwave Sun
+    // Mode 0 (opening): Glowing Striped Synthwave Sun
     cbnz    w20, .Lhg_aurora
     // dist^2 to sun center (0, sun_cy)
     fmul    s0, s21, s21
@@ -1148,7 +1184,7 @@ pass_horizon_grid:
     b       .Lhg_sky_store
 
 .Lhg_aurora:
-    // Mode 1 (Act 4/5): Cinematic sweeping aurora ribbons behind NEONDOJO
+    // Mode 1 (title): Cinematic sweeping aurora ribbons behind NEONDOJO
     // wave = sin(nx * 2.2 + t * 0.7) * 0.14 + 0.48
     LDF     s0, k_2_2
     fmul    s0, s21, s0
@@ -1228,7 +1264,7 @@ pass_horizon_grid:
     bl      fast_exp
     fmov    s17, s0                 // s17 = line_z
 
-    // Water shimmer wave for sun reflection (Act 1)
+    // Water shimmer wave for sun reflection (opening)
     fmov    s0, #6.0
     fmul    s0, s13, s0
     fmov    s1, #4.0
@@ -1241,7 +1277,7 @@ pass_horizon_grid:
     LDF     s19, k_inv_180
     LDF     s20, k_neg320
 .Lhg_gnd_x:
-    scvtf   s0, w3
+    scvtf   s0, w3, #1
     fadd    s0, s0, s20
     fmul    s21, s0, s19            // nx
     fmul    s25, s21, s13           // u = nx * z
@@ -1289,7 +1325,7 @@ pass_horizon_grid:
     LDF     s1, k_1_65
     fmadd   s24, s26, s1, s24       // B
 
-    // Act 1: Sun specular reflection column shimmering across the dark ocean grid
+    // opening: Sun specular reflection column shimmering across the dark ocean grid
     cbnz    w20, .Lhg_gnd_store
     fadd    s0, s21, s18            // rippled nx
     fabs    s0, s0
@@ -1338,15 +1374,15 @@ pass_stars:
 .Lstar_loop:
     ldp     s0, s1, [x19], #8       // rx, ry
     ldp     s2, s10, [x19], #8      // phase, bright (s10 preserved across fast_sin)
-    // x = rx * 638 + 1
+    // x = rx * 1276 + 1
     LDF     s4, k_638
     fmul    s0, s0, s4
-    fcvtzs  w2, s0
+    fcvtzs  w2, s0, #1
     add     w2, w2, #1
-    // y = ry * 164 + 2
+    // y = ry * 328 + 2
     LDF     s4, k_164
     fmul    s1, s1, s4
-    fcvtzs  w3, s1
+    fcvtzs  w3, s1, #1
     add     w3, w3, #2
     // Twinkle = 0.55 + 0.45 * sin(t * 2.5 + phase * 6.28)
     fmov    s4, #2.5
@@ -1361,7 +1397,7 @@ pass_stars:
     fmul    s0, s0, s0
     LDF     s4, k_2_2
     fmul    s0, s0, s4              // HDR intensity
-    // Compute pixel address: HDR + (y*640 + x)*16
+    // Compute pixel address: HDR + (y*WIDTH + x)*16
     mov     w4, #WIDTH
     madd    w4, w3, w4, w2
     add     x5, x20, x4, lsl #4
@@ -1383,7 +1419,7 @@ pass_stars:
 
 // ============================================================================
 // PASS: PROCEDURAL JAPANESE TORII GATE SDF (Neon-Rimmed + Water Reflection)
-// pass_torii_gate(w0 = mode: 0=Act1 Hero, 1=Act4/5 Crown Emblem)
+// pass_torii_gate(w0 = mode: 0=large gate, 1=crest)
 // ============================================================================
 .p2align 2
 pass_torii_gate:
@@ -1397,22 +1433,22 @@ pass_torii_gate:
     add     x20, x28, #OFF_HDR
 
     // Bounding box & scale:
-    // Mode 0 (Act 1 Hero Torii): center (320, 128), scale = 1/78, y in [18..330), x in [148..492]
-    // Mode 1 (Act 4/5 Crown):    center (320, 62),  scale = 1/28, y in [14..108],  x in [235..405]
+    // Mode 0 (opening Hero Torii): center (320, 128), scale = 1/78, y in [18..330), x in [148..492]
+    // Mode 1 (title Crown):    center (320, 62),  scale = 1/28, y in [14..108],  x in [235..405]
     cbnz    w19, .Ltorii_crown_cfg
-    mov     w21, #18                // y_min
-    mov     w22, #330               // y_max (full reflected Torii roof + fade)
-    mov     w23, #148               // x_min
-    mov     w24, #492               // x_max
+    mov     w21, #(18 * SCALE)                // y_min
+    mov     w22, #(330 * SCALE)               // y_max (full reflected Torii roof + fade)
+    mov     w23, #(148 * SCALE)               // x_min
+    mov     w24, #(492 * SCALE)               // x_max
     LDF     s10, k_128              // cy
     LDF     s11, k_inv_78           // inv_scale
     fmov    s12, #1.0              // brightness
     b       .Ltorii_run
 .Ltorii_crown_cfg:
-    mov     w21, #14
-    mov     w22, #108
-    mov     w23, #235
-    mov     w24, #405
+    mov     w21, #(14 * SCALE)
+    mov     w22, #(108 * SCALE)
+    mov     w23, #(235 * SCALE)
+    mov     w24, #(405 * SCALE)
     LDF     s10, k_62               // cy
     LDF     s11, k_inv_28           // inv_scale
     LDF     s12, k_0_65             // softer crown brightness
@@ -1428,17 +1464,17 @@ pass_torii_gate:
     // Check if below horizon (y > 172) in Mode 0 -> mirrored water reflection
     fmov    s13, #1.0               // alpha = 1.0
     fmov    s14, wzr                // x_ripple = 0
-    scvtf   s15, w1
+    scvtf   s15, w1, #1
     cbnz    w19, .Ltorii_py_ok
-    cmp     w1, #172
+    cmp     w1, #(172 * SCALE)
     b.le    .Ltorii_py_ok
     // Reflect y around 172: y_eff = 344 - y
-    mov     w2, #344
+    mov     w2, #(344 * SCALE)
     sub     w2, w2, w1
-    scvtf   s15, w2
+    scvtf   s15, w2, #1
     LDF     s13, k_0_32             // dimmer reflection
     // Water ripple: sin(y * 0.35 - t * 6.0) * 0.045
-    scvtf   s0, w1
+    scvtf   s0, w1, #1
     LDF     s1, k_0_35
     fmul    s0, s0, s1
     fmov    s1, #6.0
@@ -1453,7 +1489,7 @@ pass_torii_gate:
 
     mov     w2, w23                 // x
 .Ltorii_x:
-    scvtf   s0, w2
+    scvtf   s0, w2, #1
     LDF     s1, k_320
     fsub    s0, s0, s1
     fmul    s0, s0, s11
@@ -1489,7 +1525,7 @@ pass_torii_gate:
     ldp     s4, s5, [x6]
     ldr     s6, [x6, #8]
     cbnz    w19, 1f
-    cmp     w1, #172
+    cmp     w1, #(172 * SCALE)
     b.gt    1f
     LDF     s1, k_0_055
     fcmp    s17, s1
@@ -1530,8 +1566,194 @@ pass_torii_gate:
     ldp     x29, x30, [sp], #16
     ret
 
+// Moonlit crossing. Cache two moving silhouettes per column, then sample
+// those same contours below the waterline with a row-dependent displacement.
+// s0 = horizontal phase, returns a ridged height in s0. Preserves s8..s31.
+ridge_height:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    fmov    s5, s0
+    bl      fast_sin
+    fabs    s6, s0
+    fmov    s1, #3.75
+    fmadd   s0, s5, s1, s1
+    bl      fast_sin
+    fabs    s0, s0
+    fmov    s1, #0.375
+    fmadd   s6, s0, s1, s6
+    fmov    s1, #11.5
+    fmul    s0, s5, s1
+    bl      fast_sin
+    fabs    s0, s0
+    fmov    s1, #0.125
+    fmadd   s0, s0, s1, s6
+    ldp     x29, x30, [sp], #16
+    ret
+
+.p2align 2
+pass_crossing:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #-16]!
+    add     x19, x28, #OFF_HDR
+    add     x20, x28, #OFF_RIDGES
+    fmov    s0, #9.0
+    fsub    s0, s8, s0
+    LDF     s1, k_0_085
+    fmul    s10, s0, s1             // moon drifts across the valley
+    mov     w2, #0
+    mov     x3, x20
+.Lridge_column:
+    sub     w4, w2, #(WIDTH / 2)
+    scvtf   s11, w4, #1
+    LDF     s0, k_inv_180
+    fmul    s11, s11, s0
+    fmov    s0, #2.25
+    fmul    s0, s11, s0
+    fmov    s1, #0.25
+    fmadd   s0, s8, s1, s0
+    bl      ridge_height
+    LDF     s1, k_0_22
+    fmov    s2, #0.1875
+    fmadd   s12, s0, s1, s2
+    fmov    s0, #3.5
+    fmul    s0, s11, s0
+    fmov    s1, #0.875
+    fmadd   s0, s8, s1, s0
+    bl      ridge_height
+    LDF     s1, k_0_14
+    LDF     s2, k_0_035
+    fmadd   s0, s0, s1, s2
+    stp     s12, s0, [x3], #8
+    add     w2, w2, #1
+    cmp     w2, #WIDTH
+    b.lo    .Lridge_column
+
+    mov     w1, #0
+.Lcross_row:
+    mov     w4, #(220 * SCALE)
+    sub     w4, w4, w1
+    scvtf   s11, w4, #1
+    LDF     s0, k_inv_180
+    fmul    s11, s11, s0
+    fmov    s12, #1.0               // reflection attenuation
+    mov     w6, #0
+    tbz     w4, #31, .Lcross_sky
+    fneg    s11, s11
+    // Wave spacing expands toward the viewer. Use the same offset for
+    // the moon and the ridges to keep their reflections attached.
+    LDF     s0, k_320
+    fmov    s1, #0.1875
+    fadd    s1, s11, s1
+    fdiv    s0, s0, s1
+    fmov    s1, #6.0
+    fmadd   s0, s8, s1, s0
+    bl      fast_sin
+    fmul    s1, s0, s11
+    fmov    s2, #28.0
+    fmul    s1, s1, s2
+    fcvtzs  w6, s1
+    fmov    s1, #0.1875
+    fmul    s1, s1, s11             // calmer surface near the shoreline
+    fmov    s2, #0.375
+    fmadd   s12, s0, s1, s2
+.Lcross_sky:
+    fmov    s0, #0.625
+    fsub    s14, s11, s0
+    fmul    s14, s14, s14           // squared height relative to eclipse
+    fmov    s0, #1.25
+    fsub    s15, s0, s11
+    fmul    s15, s15, s15           // horizon haze
+    mov     w7, #(WIDTH - 1)
+    mov     w2, #0
+.Lcross_pixel:
+    add     w3, w2, w6
+    cmp     w3, #0
+    csel    w3, wzr, w3, lt
+    cmp     w3, w7
+    csel    w3, w7, w3, gt
+    add     x4, x20, x3, lsl #3
+    ldp     s17, s18, [x4]
+    fcmp    s11, s18
+    b.lt    .Lnear_peak
+    fcmp    s11, s17
+    b.lt    .Lfar_peak
+
+    sub     w3, w3, #(WIDTH / 2)
+    scvtf   s0, w3, #1
+    LDF     s1, k_inv_180
+    fmul    s0, s0, s1
+    fsub    s0, s0, s10
+    fmadd   s0, s0, s0, s14
+    fsqrt   s0, s0
+    fmov    s1, #0.34375
+    fsub    s0, s0, s1
+    // A dark disk against a peach sky. Two falloffs form a narrow
+    // incandescent ring and a softer corona that pulses on the kick.
+    LDF     s20, k_0_012
+    LDF     s21, k_0_018
+    LDF     s22, k_0_07
+    fcmp    s0, #0.0
+    b.lt    .Lcorona
+    LDF     s1, k_0_42
+    fmadd   s20, s15, s1, s20
+    LDF     s1, k_0_07
+    fmadd   s21, s15, s1, s21
+    fmov    s1, #0.25
+    fmadd   s22, s15, s1, s22
+.Lcorona:
+    fabs    s0, s0
+    LDF     s1, k_0_012
+    fadd    s1, s0, s1
+    LDF     s2, k_0_035
+    fdiv    s1, s2, s1
+    fmul    s2, s1, s1
+    fmov    s3, #0.5
+    fmadd   s3, s9, s3, s3
+    fmadd   s20, s1, s3, s20
+    fadd    s20, s20, s2
+    fmov    s3, #0.5
+    fmadd   s21, s2, s3, s21
+    fmov    s3, #0.25
+    fmadd   s22, s2, s3, s22
+    b       .Lcross_store
+.Lfar_peak:
+    fsub    s0, s17, s11
+    LDF     s20, k_0_075
+    LDF     s21, k_0_04
+    LDF     s22, k_0_18
+    b       .Lridge_rim
+.Lnear_peak:
+    fsub    s0, s18, s11
+    LDF     s20, k_0_012
+    LDF     s21, k_0_015
+    LDF     s22, k_0_055
+.Lridge_rim:
+    LDF     s1, k_0_00018
+    fmadd   s0, s0, s0, s1
+    fdiv    s0, s1, s0
+    LDF     s1, k_0_38
+    fmadd   s21, s0, s1, s21
+    fadd    s22, s22, s0
+.Lcross_store:
+    fmul    s20, s20, s12
+    fmul    s21, s21, s12
+    fmul    s22, s22, s12
+    stp     s20, s21, [x19], #8
+    str     s22, [x19], #4
+    str     wzr, [x19], #4
+    add     w2, w2, #1
+    cmp     w2, #WIDTH
+    b.lo    .Lcross_pixel
+    add     w1, w1, #1
+    cmp     w1, #HEIGHT
+    b.lo    .Lcross_row
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+
 // ============================================================================
-// PASS 2: ACT 2 — NEON DOJO WARP TUNNEL (Backgammon-Chevron Ribs + Core Glow)
+// TUNNEL — NEON DOJO WARP TUNNEL (Backgammon-Chevron Ribs + Core Glow)
 // ============================================================================
 .p2align 2
 pass_neon_tunnel:
@@ -1559,18 +1781,18 @@ pass_neon_tunnel:
     LDF     s0, k_0_45
     fmul    s14, s8, s0             // s14 = rot
 
-    mov     w1, #0                  // y = 0..359
+    mov     w1, #0                  // pixel row
 .Ltun_y:
-    scvtf   s0, w1
+    scvtf   s0, w1, #1
     LDF     s1, k_180
     fsub    s0, s0, s1
     LDF     s1, k_inv_180
     fmul    s0, s0, s1
     fsub    s15, s0, s12            // s15 = dy
 
-    mov     w2, #0                  // x = 0..639
+    mov     w2, #0                  // pixel column
 .Ltun_x:
-    scvtf   s0, w2
+    scvtf   s0, w2, #1
     LDF     s1, k_320
     fsub    s0, s0, s1
     LDF     s1, k_inv_180
@@ -1695,7 +1917,7 @@ pass_neon_tunnel:
     ret
 
 // ============================================================================
-// PASS: ORBITING 3D HDR PLASMA BOKEH ORBS (Act 2 overlay)
+// PASS: ORBITING 3D HDR PLASMA BOKEH ORBS
 // ============================================================================
 .p2align 2
 pass_tunnel_orbs:
@@ -1749,15 +1971,41 @@ pass_tunnel_orbs:
     LDF     s0, k_64
     fminnm  s14, s14, s0
 
-    // Bounding box [cx-rad..cx+rad], [cy-rad..cy+rad] clamped to screen
+    // Project the sphere into framebuffer pixels before clipping.
+    fadd    s12, s12, s12
+    fadd    s13, s13, s13
+    fadd    s14, s14, s14
+    // Color: even = cyan, odd = coral-gold
+    tst     w20, #1
+    b.ne    1f
+    LDF     s15, k_0_15
+    LDF     s16, k_1_35
+    LDF     s17, k_1_85
+    b       2f
+1:  LDF     s15, k_1_85
+    LDF     s16, k_0_38
+    LDF     s17, k_0_65
+2:  bl      draw_glow
+    add     w20, w20, #1
+    cmp     w20, #6
+    b.lt    .Lorb_loop
+
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+
+// x19 = HDR, s12/s13 = center in pixels, s14 = radius, s15..17 = color.
+// Clobbers x1..8, x17, s0..7, s18..19. Clip before computing addresses.
+.p2align 2
+draw_glow:
     fsub    s0, s12, s14
     fcvtzs  w1, s0                  // x0
     fadd    s0, s12, s14
-    fcvtzs  w2, s0                  // x1
+    fcvtps  w2, s0                  // x1
     fsub    s0, s13, s14
     fcvtzs  w3, s0                  // y0
     fadd    s0, s13, s14
-    fcvtzs  w4, s0                  // y1
+    fcvtps  w4, s0                  // y1
     cmp     w1, #0
     csel    w1, wzr, w1, lt
     cmp     w3, #0
@@ -1769,21 +2017,11 @@ pass_tunnel_orbs:
     cmp     w4, w5
     csel    w4, w5, w4, gt
     cmp     w1, w2
-    b.ge    .Lorb_next
+    b.ge    .Lglow_done
     cmp     w3, w4
-    b.ge    .Lorb_next
+    b.ge    .Lglow_done
 
-    // Color: even = cyan, odd = coral-gold
-    tst     w20, #1
-    b.ne    1f
-    LDF     s15, k_0_15
-    LDF     s16, k_1_35
-    LDF     s17, k_1_85
-    b       2f
-1:  LDF     s15, k_1_85
-    LDF     s16, k_0_38
-    LDF     s17, k_0_65
-2:  fmov    s0, #1.0
+    fmov    s0, #1.0
     fdiv    s18, s0, s14            // inv_rad
 
     mov     w5, w3                  // y
@@ -1826,17 +2064,176 @@ pass_tunnel_orbs:
     cmp     w5, w4
     b.lt    .Lorb_y
 
-.Lorb_next:
-    add     w20, w20, #1
-    cmp     w20, #6
-    b.lt    .Lorb_loop
+.Lglow_done:
+    ret
 
+// Rotating (2,3) torus knot. The twelve strands wrap around a common
+// centerline. Perspective changes both the projected size and the glow.
+.p2align 2
+pass_knot:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #-16]!
+    stp     x21, x22, [sp, #-16]!
+    add     x19, x28, #OFF_HDR
+
+    // A soft violet glow behind the knot. The framebuffer is reused
+    // between unrelated scenes, so every pixel gets a fresh background.
+    mov     x3, x19
+    mov     w1, #0
+    LDF     s10, k_inv_180
+    LDF     s11, k_0_055
+    LDF     s12, k_0_14
+    LDF     s13, k_0_025
+.Lknot_y:
+    sub     w2, w1, #(HEIGHT / 2)
+    scvtf   s0, w2, #1
+    fmul    s0, s0, s10
+    fmov    s1, #0.75
+    fmadd   s1, s0, s0, s1
+    mov     w2, #0
+.Lknot_x:
+    sub     w4, w2, #(WIDTH / 2)
+    scvtf   s0, w4, #1
+    fmul    s0, s0, s10
+    fmadd   s0, s0, s0, s1
+    fmov    s2, #1.0
+    fdiv    s0, s2, s0
+    fmul    s2, s0, s11
+    fmul    s3, s0, s13
+    fmul    s4, s0, s12
+    stp     s2, s3, [x3], #8
+    str     s4, [x3], #4
+    str     wzr, [x3], #4
+    add     w2, w2, #1
+    cmp     w2, #WIDTH
+    b.lo    .Lknot_x
+    add     w1, w1, #1
+    cmp     w1, #HEIGHT
+    b.lo    .Lknot_y
+
+    fmov    s0, #0.875
+    fmul    s0, s8, s0
+    bl      fast_sin
+    fmov    s1, #0.625
+    fmul    s10, s0, s1             // sin(tilt)
+    fmov    s1, #1.0
+    fmsub   s1, s10, s10, s1
+    fsqrt   s11, s1                 // cos(tilt)
+    mov     w20, #0
+.Lknot_sample:
+    // Reuse the centerline and its azimuth for all strands at this u.
+    scvtf   s20, w20, #10           // u = sample / 1024 turns
+    fmov    s0, #2.0
+    LDF     s1, k_0_12
+    fmul    s1, s1, s8
+    fmadd   s0, s20, s0, s1
+    fmov    s21, s0
+    bl      fast_sin_phase
+    fmov    s22, s0
+    fmov    s1, #0.25
+    fadd    s0, s21, s1
+    bl      fast_sin_phase
+    fmov    s21, s0                 // s21,s22 = cos,sin of azimuth
+    fmov    s1, #3.0
+    fmul    s0, s20, s1
+    fmov    s23, s0
+    bl      fast_sin_phase
+    fmov    s1, #0.25
+    fmul    s24, s0, s1             // z
+    fadd    s0, s23, s1
+    bl      fast_sin_phase
+    fmov    s1, #0.25
+    fmov    s2, #0.53125
+    fmadd   s23, s0, s1, s2         // radius
+    fmov    s0, #7.0
+    fmov    s1, #0.3125
+    fmul    s1, s8, s1
+    fmadd   s25, s20, s0, s1        // strand twist and travel
+    mov     w21, #0
+.Lknot_strand:
+    scvtf   s0, w21
+    LDF     s1, k_inv_12
+    fmadd   s26, s0, s1, s25
+    fmov    s0, s26
+    bl      fast_sin_phase
+    LDF     s1, k_0_085
+    fmadd   s27, s0, s1, s24
+    fmov    s0, #0.25
+    fadd    s0, s26, s0
+    bl      fast_sin_phase
+    LDF     s1, k_0_085
+    fmadd   s26, s0, s1, s23
+    fmul    s12, s26, s21           // x
+    fmul    s13, s26, s22           // y
+    fmul    s0, s27, s11
+    fmadd   s0, s13, s10, s0        // rotated z
+    fmul    s13, s13, s11
+    fmsub   s13, s27, s10, s13      // rotated y
+
+    fmov    s1, #0.375
+    fmov    s2, #1.0
+    fmadd   s1, s0, s1, s2
+    fdiv    s1, s2, s1              // perspective
+    LDF     s2, k_knot_width
+    fmul    s2, s2, s1
+    LDF     s3, k_640
+    fmadd   s12, s12, s2, s3
+    LDF     s2, k_knot_height
+    fmul    s2, s2, s1
+    LDF     s3, k_360
+    fmadd   s13, s13, s2, s3
+    fmov    s2, #2.0
+    fmov    s3, #3.75
+    fmadd   s14, s9, s2, s3
+    fmul    s14, s14, s1
+    // Keep individual strands visible where the loops cross.
+    fmul    s1, s1, s1
+    fmov    s2, #0.4375
+    fmul    s1, s1, s2
+    cmp     w21, #6
+    b.hs    .Lknot_warm
+    LDF     s15, k_0_08
+    fmov    s16, #1.125
+    fmov    s17, #2.0
+    b       .Lknot_color
+.Lknot_warm:
+    fmov    s15, #2.0
+    fmov    s16, #0.25
+    fmov    s17, #0.625
+.Lknot_color:
+    fmul    s15, s15, s1
+    fmul    s16, s16, s1
+    fmul    s17, s17, s1
+    // A bright bead travels around the first strand every four seconds.
+    cbnz    w21, .Lknot_draw
+    fmov    s1, #0.25
+    fmsub   s0, s8, s1, s20
+    frintn  s1, s0
+    fsub    s0, s0, s1
+    fabs    s0, s0
+    LDF     s1, k_0_012
+    fcmp    s0, s1
+    b.hs    .Lknot_draw
+    fmov    s1, #3.0
+    fmul    s14, s14, s1
+    fmov    s15, #1.5
+.Lknot_draw:
+    bl      draw_glow
+    add     w21, w21, #1
+    cmp     w21, #12
+    b.lo    .Lknot_strand
+    add     w20, w20, #1
+    cmp     w20, #1024
+    b.lo    .Lknot_sample
+
+    ldp     x21, x22, [sp], #16
     ldp     x19, x20, [sp], #16
     ldp     x29, x30, [sp], #16
     ret
 
 // ============================================================================
-// PASS 3: ACT 3 — NEON BACKGAMMON ARENA (Perspective Board, 24 Points,
+// ARENA — NEON BACKGAMMON ARENA (Perspective Board, 24 Points,
 //         Animated Luminous Checkers, Harmonic Ripple Waves & Aurora Sky)
 // ============================================================================
 .p2align 2
@@ -1861,15 +2258,15 @@ pass_bg_arena:
     LDF     s1, k_0_22
     fmul    s11, s0, s1             // s11 = pan_x
 
-    mov     w1, #0                  // y = 0..359
+    mov     w1, #0                  // pixel row
 .Lbg_y:
-    cmp     w1, #142
+    cmp     w1, #(142 * SCALE)
     b.ge    .Lbg_plane_row
 
     // --- UPPER COSMIC AURORA SKY (y < 142) ---
-    mov     w2, #142
+    mov     w2, #(142 * SCALE)
     sub     w2, w2, w1
-    scvtf   s12, w2
+    scvtf   s12, w2, #1
     LDF     s0, k_inv_142
     fmul    s12, s12, s0            // h in (0..1]
     fmov    s0, #-3.5
@@ -1878,7 +2275,7 @@ pass_bg_arena:
     fmov    s13, s0                 // horizon glow
     mov     w2, #0
 .Lbg_sky_x:
-    scvtf   s0, w2
+    scvtf   s0, w2, #1
     LDF     s1, k_320
     fsub    s0, s0, s1
     LDF     s1, k_inv_180
@@ -1924,8 +2321,8 @@ pass_bg_arena:
 
     // --- PERSPECTIVE NEON BACKGAMMON BOARD PLANE (y >= 142) ---
 .Lbg_plane_row:
-    sub     w2, w1, #136
-    scvtf   s0, w2
+    sub     w2, w1, #(136 * SCALE)
+    scvtf   s0, w2, #1
     LDF     s1, k_inv_180
     fmul    s0, s0, s1
     LDF     s1, k_0_88
@@ -1943,7 +2340,7 @@ pass_bg_arena:
 
     mov     w2, #0
 .Lbg_gnd_x:
-    scvtf   s0, w2
+    scvtf   s0, w2, #1
     LDF     s1, k_320
     fsub    s0, s0, s1
     LDF     s1, k_inv_180
@@ -2159,7 +2556,7 @@ pass_bg_arena:
     ret
 
 // ============================================================================
-// PASS: FLOATING GLOWING 3-1 NEON DICE (Act 3 homage to NeonDojo opening)
+// PASS: FLOATING GLOWING 3-1 NEON DICE
 // ============================================================================
 .p2align 2
 pass_dice_31:
@@ -2179,20 +2576,20 @@ pass_dice_31:
 
     // Draw 2 dice: Left die (3-pip) at cx=276, Right die (1-pip) at cx=364
     // Size half-width = 22px, bounding box y in [44..132], x in [236..404]
-    mov     w1, #44
+    mov     w1, #(44 * SCALE)
 .Ldice_y:
-    scvtf   s0, w1
+    scvtf   s0, w1, #1
     fsub    s11, s0, s10            // dy
-    mov     w2, #236
+    mov     w2, #(236 * SCALE)
 .Ldice_x:
     // Test left die (cx=276, w3=0) vs right die (cx=364, w3=1)
     mov     w3, #0
     LDF     s12, k_276
-    cmp     w2, #320
+    cmp     w2, #(320 * SCALE)
     b.lt    1f
     mov     w3, #1
     LDF     s12, k_364
-1:  scvtf   s0, w2
+1:  scvtf   s0, w2, #1
     fsub    s12, s0, s12            // dx
     // Rounded box SDF: half=22, r=5
     fabs    s0, s12
@@ -2285,10 +2682,10 @@ pass_dice_31:
     str     s6, [x5, #8]
 
     add     w2, w2, #1
-    cmp     w2, #404
+    cmp     w2, #(404 * SCALE)
     b.lt    .Ldice_x
     add     w1, w1, #1
-    cmp     w1, #132
+    cmp     w1, #(132 * SCALE)
     b.lt    .Ldice_y
 
     ldp     x19, x20, [sp], #16
@@ -2296,7 +2693,7 @@ pass_dice_31:
     ret
 
 // ============================================================================
-// PASS 4: ACT 4 & 5 — HERO "NEONDOJO" VECTOR SDF WORDMARK + WATER REFLECTION
+// TITLE — "NEONDOJO" VECTOR SDF WORDMARK + WATER REFLECTION
 // Dual-tone Electric Cyan ("NEON") + Hot Coral-Magenta ("DOJO"), white-hot
 // neon tube core, animated ignition flicker, diagonal sheen, mirrored rippled
 // reflection on the horizon floor below, and neon underline bar.
@@ -2311,9 +2708,8 @@ pass_neondojo_wordmark:
 
     add     x19, x28, #OFF_HDR
 
-    // Local time since reveal: lt = t - 24.0
-    fmov    s0, #24.0
-    fsub    s11, s8, s0             // s11 = lt (0.0 .. 16.0)
+    LDF     s0, k_title_time
+    fsub    s11, s8, s0             // seconds since the reveal
 
     // Sweeping specular sheen X position in wordmark coords [-6..+6] every 4s
     fmov    s0, #0.25
@@ -2324,25 +2720,25 @@ pass_neondojo_wordmark:
     fmov    s2, #-9.0
     fmadd   s12, s0, s1, s2         // s12 = sheen_x
 
-    // Wordmark layout in screen pixels:
+    // Wordmark layout in design points:
     //   8 letters, total width 10.45 units * 46 px/unit = 480.7 px -> x in [80..560]
     //   Letter height 1.6 units * 46 = 73.6 px -> y in [112..186], baseline at y=186
     //   Horizon at y=204 -> mirrored reflection spans y in [218..310]
-    mov     w1, #72                 // y
+    mov     w1, #(72 * SCALE)                 // y
 .Lwm_y:
     // Determine if main wordmark (y <= 204) or mirrored reflection (y > 204)
     fmov    s13, #1.0               // refl_atten = 1.0
     fmov    s14, wzr                // x_ripple = 0
-    scvtf   s15, w1
-    cmp     w1, #204
+    scvtf   s15, w1, #1
+    cmp     w1, #(204 * SCALE)
     b.le    1f
     // Reflection: mirror around y=204 -> y_eff = 408 - y
-    mov     w2, #408
+    mov     w2, #(408 * SCALE)
     sub     w2, w2, w1
-    scvtf   s15, w2
+    scvtf   s15, w2, #1
     // Fade reflection by distance from horizon
-    sub     w2, w1, #204
-    scvtf   s0, w2
+    sub     w2, w1, #(204 * SCALE)
+    scvtf   s0, w2, #1
     LDF     s1, k_inv_120
     fmul    s0, s0, s1
     fmov    s1, #1.0
@@ -2352,7 +2748,7 @@ pass_neondojo_wordmark:
     LDF     s1, k_0_38
     fmul    s13, s0, s1             // refl_atten
     // Horizontal water ripple
-    scvtf   s0, w1
+    scvtf   s0, w1, #1
     LDF     s1, k_0_42
     fmul    s0, s0, s1
     fmov    s1, #6.0
@@ -2375,10 +2771,10 @@ pass_neondojo_wordmark:
     fcmp    s15, s0
     b.gt    .Lwm_y_next
 
-    mov     w2, #24                 // x
+    mov     w2, #(24 * SCALE)                 // x
 .Lwm_x:
     // wx = (x - 320.0) / 46.0 + x_ripple (wordmark spans [-5.225, +5.225])
-    scvtf   s0, w2
+    scvtf   s0, w2, #1
     LDF     s1, k_320
     fsub    s0, s0, s1
     LDF     s1, k_inv_46
@@ -2545,11 +2941,11 @@ pass_neondojo_wordmark:
 
 .Lwm_x_next:
     add     w2, w2, #1
-    cmp     w2, #616
+    cmp     w2, #(616 * SCALE)
     b.lt    .Lwm_x
 .Lwm_y_next:
     add     w1, w1, #1
-    cmp     w1, #328
+    cmp     w1, #(328 * SCALE)
     b.lt    .Lwm_y
 
     ldp     x23, x24, [sp], #16
@@ -2559,7 +2955,7 @@ pass_neondojo_wordmark:
     ret
 
 // ============================================================================
-// PASS: DRIFTING GLOWING NEON EMBERS (Act 4 & 5 overlay)
+// PASS: DRIFTING GLOWING NEON EMBERS (title and knot overlay)
 // ============================================================================
 .p2align 2
 pass_embers:
@@ -2593,15 +2989,15 @@ pass_embers:
     fmadd   s0, s0, s4, s13
     LDF     s4, k_634
     fmul    s0, s0, s4
-    fcvtzs  w2, s0
+    fcvtzs  w2, s0, #1
     add     w2, w2, #3
     cmp     w2, #2
     b.lt    .Lemb_next
-    cmp     w2, #637
+    cmp     w2, #(WIDTH - 3)
     b.gt    .Lemb_next
     LDF     s4, k_354
     fmul    s15, s15, s4
-    fcvtzs  w3, s15
+    fcvtzs  w3, s15, #1
     add     w3, w3, #3
     // Horizontal three-pixel spark (center bright, neighbors 0.42x)
     LDF     s6, k_2_4               // intensity
@@ -2660,7 +3056,7 @@ pass_embers:
 
 // ============================================================================
 // SEPARABLE HDR BLOOM PASS (NEON SIMD)
-// 1. Downsample 640x360 -> 160x90 with bright-pass threshold (0.52)
+// 1. Downsample 1280x720 -> 320x180 with bright-pass threshold (0.52)
 // 2. Two iterations of separable 7-tap Gaussian H + V blur in NEON (v0.4s)
 // ============================================================================
 .p2align 2
@@ -2681,7 +3077,7 @@ pass_hdr_bloom:
     dup     v17.4s, v0.s[0]         // bright-pass threshold 0.52
     movi    v18.4s, #0
 
-    mov     w1, #0                  // by = 0..89
+    mov     w1, #0                  // bloom row
 .Lbl_ds_y:
     lsl     w2, w1, #2              // y = by * 4
     mov     w3, #WIDTH
@@ -2692,7 +3088,7 @@ pass_hdr_bloom:
     mul     w6, w1, w6
     add     x7, x20, x6, lsl #4     // dst row
 
-    mov     w8, #0                  // bx = 0..159
+    mov     w8, #0                  // bloom column
 .Lbl_ds_x:
     // Sample 2x2 strided sub-quad inside 4x4 cell in NEON
     ldr     q0, [x4]
@@ -2875,43 +3271,47 @@ pass_tonemap_bgra:
     add     x20, x28, #OFF_BLOOMA
     mov     x21, x0                 // dst BGRA8
 
-    // Global exposure/fade envelope:
-    //   Fade in:  0.0 .. 1.6s
-    //   Flash at the wordmark reveal, 24.0s
-    //   Fade out: 37.0 .. 40.0s
-    fmov    s10, #1.0               // exposure = 1.0
-    fmov    s11, wzr                // flash_add = 0.0
-
-    LDF     s0, k_1_6
-    fcmp    s8, s0
+    // Fade in over one second and fade out over the final bar.
+    fmov    s10, #1.0
+    fmov    s11, wzr
+    fcmp    s8, s10
     b.ge    1f
-    fdiv    s10, s8, s0
-    fmul    s10, s10, s10
+    fmul    s10, s8, s8
     b       .Ltm_env_done
-1:  LDF     s0, k_37_0
+1:  LDF     s0, k_38
     fcmp    s8, s0
     b.le    2f
     LDF     s1, k_40
     fsub    s10, s1, s8
-    LDF     s1, k_inv_3
+    fmov    s1, #0.5
     fmul    s10, s10, s1
-    fmov    s1, wzr
-    fmaxnm  s10, s10, s1
     fmul    s10, s10, s10
     b       .Ltm_env_done
-2:  // Hero Reveal white-cyan flash at t = 24.0s (24.0 .. 24.85s)
-    fmov    s0, #24.0
+2:  // Soften the first four cuts with a short exposure dip. The final
+    // cut blooms into the title in sync with the cymbal and lead.
+    LDF     s0, k_title_time
     fsub    s0, s8, s0
     fcmp    s0, #0.0
-    b.lt    .Ltm_env_done
-    LDF     s1, k_0_85
-    fcmp    s0, s1
+    b.ge    .Ltitle_flash
+    fmov    s0, #6.0
+    fdiv    s1, s8, s0
+    frintn  s1, s1
+    fmov    s2, #4.0
+    fcmp    s1, s2
     b.gt    .Ltm_env_done
-    fmov    s1, #-5.5
+    fmsub   s1, s1, s0, s8
+    fabs    s1, s1
+    fmov    s2, #5.0
+    fmov    s3, #0.375
+    fmadd   s1, s1, s2, s3
+    fminnm  s10, s10, s1
+    b       .Ltm_env_done
+.Ltitle_flash:
+    fmov    s1, #-8.0
     fmul    s0, s0, s1
     bl      fast_exp
-    LDF     s1, k_2_2
-    fmul    s11, s0, s1             // flash_add
+    fmov    s1, #1.5
+    fmul    s11, s0, s1
 .Ltm_env_done:
 
     // Subtle beat-reactive chromatic aberration offset: 0 at rest, 1..2 px on kick
@@ -2939,11 +3339,11 @@ pass_tonemap_bgra:
     dup     v28.4s, v0.s[0]         // 1.0
     dup     v29.4s, v11.s[0]        // flash_add
 
-    mov     w1, #0                  // y = 0..359
+    mov     w1, #0                  // pixel row
 .Ltm_y:
     // Row vignette Y term: vy = ((y - 180) / 180)^2
-    sub     w2, w1, #180
-    scvtf   s0, w2
+    sub     w2, w1, #(180 * SCALE)
+    scvtf   s0, w2, #1
     LDF     s1, k_inv_180
     fmul    s0, s0, s1
     fmul    s12, s0, s0             // ny^2
@@ -2980,7 +3380,7 @@ pass_tonemap_bgra:
     mul     w3, w1, w5
     add     x8, x19, x3, lsl #4     // HDR row base
 
-    mov     w2, #0                  // x = 0..639
+    mov     w2, #0                  // pixel column
 .Ltm_x:
     // Chromatic aberration: R from x - ca, G from x, B from x + ca
     sub     w3, w2, w22
@@ -3033,8 +3433,8 @@ pass_tonemap_bgra:
     fadd    v0.4s, v0.4s, v29.4s
 
     // Radial vignette * row_scale
-    sub     w3, w2, #320
-    scvtf   s3, w3
+    sub     w3, w2, #(320 * SCALE)
+    scvtf   s3, w3, #1
     LDF     s4, k_inv_320
     fmul    s3, s3, s4
     fmadd   s3, s3, s3, s12         // nx^2 + ny^2
@@ -3151,7 +3551,7 @@ mac_init_window:
     mov     x2, #0
     bl      _objc_msgSend
 
-    // win = [[NSWindow alloc] initWithContentRect:{0,0,640,360} styleMask:3 backing:2 defer:NO]
+    // The normal window uses 640x360 points, --2x uses 1280x720 points.
     LEA     x0, str_NSWindow
     bl      _objc_getClass
     mov     x21, x0
@@ -3169,6 +3569,11 @@ mac_init_window:
     fmov    d1, xzr
     LDF     d2, k_640_d
     LDF     d3, k_360_d
+    ldr     w2, [x19, #ST_LARGE]
+    cbz     w2, .Lwindow_size
+    fadd    d2, d2, d2
+    fadd    d3, d3, d3
+.Lwindow_size:
     mov     x2, #3                  // Titled | Closable
     mov     x3, #2                  // NSBackingStoreBuffered
     mov     x4, #0                  // defer = NO
@@ -3213,6 +3618,18 @@ mac_init_window:
     mov     x0, x20
     bl      _objc_msgSend
     str     x0, [x19, #ST_CA_LAYER]
+
+    // The image always has 1280x720 pixels. Size its layer in AppKit points.
+    LEA     x0, sel_setContentsScale
+    bl      _sel_registerName
+    mov     x1, x0
+    ldr     x0, [x19, #ST_CA_LAYER]
+    fmov    d0, #2.0
+    ldr     w2, [x19, #ST_LARGE]
+    cbz     w2, .Llayer_scale
+    fmov    d0, #1.0
+.Llayer_scale:
+    bl      _objc_msgSend
 
     // [win makeKeyAndOrderFront:nil]
     LEA     x0, sel_makeKeyAndOrderFront
@@ -3283,7 +3700,8 @@ aq_callback:
     add     x6, x3, x5
     str     x6, [x12, #ST_PCM_OFF]
 
-    add     x7, x0, #OFF_PCM
+    mov     x7, #OFF_PCM
+    add     x7, x0, x7
     add     x7, x7, x3              // src ptr
     ldr     x8, [x2, #8]            // dst = inBuffer->mAudioData
     str     w5, [x2, #16]           // inBuffer->mAudioDataByteSize = chunk
@@ -3454,7 +3872,7 @@ mac_run_loop:
     bl      _CGDataProviderCreateWithData
     mov     x24, x0                 // dp
 
-    // CGImageCreate(640, 360, 8, 32, 2560, cs, 0x2006, dp, NULL, false, 0)
+    // CGImageCreate(1280, 720, 8, 32, 5120, cs, 0x2006, dp, NULL, false, 0)
     stp     xzr, xzr, [sp, #0]      // decode=NULL, shouldInterpolate=0, intent=0
     str     xzr, [sp, #16]
     mov     x0, #WIDTH
@@ -3473,7 +3891,7 @@ mac_run_loop:
     ldr     x1, [x19, #ST_SEL_SETCONT]
     bl      _objc_msgSend
 
-    // Flush CoreAnimation immediately for tear-free 60fps
+    // Commit this frame before pacing to the next tick.
     ldr     x0, [x19, #ST_CLS_CATX]
     ldr     x1, [x19, #ST_SEL_FLUSH]
     bl      _objc_msgSend
@@ -3527,8 +3945,45 @@ mac_run_loop:
     ret
 
 // ============================================================================
+// Offline export. Each frame is rendered once, regardless of encoder speed.
+// stdout contains only tightly packed BGRA. A pipe may take several writes.
+// ============================================================================
+.p2align 2
+stream_frames:
+    mov     w19, #0
+.Lstream_frame:
+    mov     w0, w19
+    add     x1, x28, #OFF_FB0
+    bl      render_frame
+    add     x20, x28, #OFF_FB0
+    LOAD32  x21, FB_BYTES
+.Lstream_write:
+    mov     x0, #1
+    mov     x1, x20
+    mov     x2, x21
+    mov     x16, #SYS_write
+    svc     #0x80
+    b.cs    .Lfatal_exit
+    cbz     x0, .Lfatal_exit
+    add     x20, x20, x0
+    subs    x21, x21, x0
+    b.ne    .Lstream_write
+    add     w19, w19, #1
+    cmp     w19, #TOTAL_FRAMES
+    b.lo    .Lstream_frame
+    b       .Lsuccess
+
+export_wav:
+    LEA     x0, str_wav_name
+    LEA     x1, wav_header_44
+    mov     x2, #44
+    mov     x3, #OFF_PCM
+    add     x3, x28, x3
+    LOAD32  x4, PCM_BYTES
+    b       write_media_file
+
 // HEADLESS SELF-TEST / BENCHMARK MODE (--verify)
-// Renders 5 keyframes (one per Act), dumps 640x360 PPMs + 40s WAV via raw
+// Renders keyframes and the final fade, dumps 1280x720 PPMs + 40s WAV via raw
 // BSD open/write/close syscalls, and prints exact frame-time metrics.
 // ============================================================================
 .p2align 2
@@ -3543,17 +3998,11 @@ run_verify_mode:
     mov     x19, x0                 // synth ticks
     mrs     x20, cntfrq_el0
 
-    // Export the same PCM stream used for live playback.
-    LEA     x0, str_wav_name
-    LEA     x1, wav_header_44
-    mov     x2, #44
-    add     x3, x28, #OFF_PCM
-    LOAD32  x4, PCM_BYTES
-    bl      write_media_file
+    bl      export_wav
 
-    // Render & dump 5 keyframe PPMs across all 5 Acts
-    LEA     x21, verify_frames      // 5 uint32 frame indices
-    LEA     x22, verify_names       // 5 fixed-length 16-byte filenames
+    // One PPM per scene plus a sample of the final fade.
+    LEA     x21, verify_frames      // uint32 frame indices
+    LEA     x22, verify_names       // 16-byte filename slots
     mov     w23, #0
     mov     x24, #0                 // total render ticks
 .Lver_loop:
@@ -3583,13 +4032,13 @@ run_verify_mode:
 
     add     x0, x22, x23, lsl #4   // 16-byte name slots
     LEA     x1, str_ppm_hdr
-    mov     x2, #15
+    mov     x2, #16
     add     x3, x28, #OFF_FB1
     LOAD32  x4, PPM_BYTES
     bl      write_media_file
 
     add     w23, w23, #1
-    cmp     w23, #5
+    cmp     w23, #VERIFY_COUNT
     b.lt    .Lver_loop
 
     // Print summary: "synth_ms=XXXX avg_frame_us=XXXXX\n" via raw SYS_write
@@ -3597,8 +4046,8 @@ run_verify_mode:
     mov     x0, #1000
     mul     x0, x19, x0
     udiv    x19, x0, x20
-    // avg_frame_us = (x24 / 5) * 1,000,000 / freq
-    mov     x0, #5
+    // avg_frame_us = (x24 / VERIFY_COUNT) * 1,000,000 / freq
+    mov     x0, #VERIFY_COUNT
     udiv    x24, x24, x0
     LOAD32  x0, USEC_PER_SEC
     mul     x0, x24, x0
@@ -3719,7 +4168,7 @@ k_inv_u24:          .float 5.9604645e-8
 k_inv_i31:          .float 4.6566129e-10
 k_inv_48000:        .float 2.0833333e-5
 k_inv_24000:        .float 4.1666667e-5
-k_inv_158848:       .float 6.2953264e-6
+k_inv_96000:        .float 0.0000104166667
 k_32767:            .float 32767.0
 k_neg32767:         .float -32767.0
 k_inv_60:           .float 0.016666668
@@ -3732,7 +4181,6 @@ k_inv_28:           .float 0.035714287
 k_inv_46:           .float 0.021739130
 k_inv_2_4:          .float 0.41666666
 k_inv_1_56:         .float 0.64102566
-k_inv_3:            .float 0.33333334
 
 // Synth constants
 k_135:              .float 135.0
@@ -3819,7 +4267,6 @@ k_1_45:             .float 1.45
 k_1_55:             .float 1.55
 k_1_56:             .float 1.56
 k_1_57:             .float 1.5708
-k_1_6:              .float 1.60
 k_1_65:             .float 1.65
 k_1_85:             .float 1.85
 k_2_35:             .float 2.35
@@ -3830,7 +4277,14 @@ k_3_2:              .float 3.20
 k_5_1:              .float 5.10
 k_6_6667:           .float 6.6666665
 k_36:               .float 36.0
-k_37_0:             .float 37.0
+k_title_time:       .float 32.0
+k_38:               .float 38.0
+k_0_025:            .float 0.025
+k_inv_12:           .float 0.083333333
+k_knot_width:       .float 485.0
+k_knot_height:      .float 328.0
+k_640:              .float 640.0
+k_360:              .float 360.0
 k_40:               .float 40.0
 k_62:               .float 62.0
 k_64:               .float 64.0
@@ -3884,31 +4338,63 @@ audio_format:
     .word   PCM_STRIDE, 1           // bytes per packet, frames per packet
     .word   PCM_STRIDE, 2, 16, 0    // bytes per frame, channels, bits, reserved
 
-// --- Synthwave Musical Tables (D minor: Dm9 -> Bbmaj7 -> C6/9 -> Am7) ---
+// Six sections at 120 BPM. One 16-byte row per bar. The least significant
+// bit of each mask triggers the first sixteenth. Phrase zero leaves space.
+//       chord  kick    snare   hats    bass    arp     lead  crash
 .p2align 2
+score:
+    // Gate: a heartbeat, then a short pickup.
+    .hword 0,   0x0001, 0x0000, 0x0000, 0x0101, 0x0000, 0,    0
+    .hword 1,   0x0101, 0x0000, 0x4040, 0x1111, 0x0000, 0,    0
+    .hword 2,   0x1101, 0x1000, 0x4444, 0x5111, 0x4400, 0,    0
+    // Mountains: introduce the theme over a half-time backbeat.
+    .hword 0,   0x0401, 0x0100, 0x4444, 0x4141, 0x1414, 1,    2
+    .hword 4,   0x0441, 0x0100, 0x5454, 0x4941, 0x1414, 2,    0
+    .hword 5,   0x1101, 0xd100, 0x7555, 0x1555, 0x1555, 3,    0
+    // Tunnel: straight kicks and a double-time arpeggio.
+    .hword 0,   0x1111, 0x1010, 0xdddd, 0xdddd, 0xffff, 0,    3
+    .hword 1,   0x1111, 0x1010, 0xffff, 0xdddd, 0xffff, 0,    0
+    .hword 2,   0x1911, 0x5010, 0xffff, 0x5ddd, 0x7fff, 0,    0
+    // Arena: syncopated bass and an answer to the opening theme.
+    .hword 4,   0x0541, 0x1010, 0x5555, 0x4949, 0x4444, 2,    2
+    .hword 1,   0x0941, 0x1010, 0x5555, 0x5949, 0x4444, 4,    0
+    .hword 5,   0x0141, 0x0510, 0x0555, 0x0149, 0x0555, 3,    0
+    // Knot: strip back to pads and chimes, then build to the reveal.
+    .hword 1,   0x0001, 0x0000, 0x0000, 0x0101, 0x5151, 0,    2
+    .hword 2,   0x0101, 0x0000, 0x4444, 0x1111, 0x5555, 0,    0
+    .hword 3,   0x1111, 0x1010, 0x5555, 0x5555, 0xdddd, 5,    0
+    .hword 5,   0x0111, 0x7d10, 0x7fff, 0x1ddd, 0x3fff, 3,    0
+    // Title: full theme and a sustained D minor resolution.
+    .hword 0,   0x1111, 0x1010, 0xdddd, 0xdddd, 0x5555, 6,    4
+    .hword 1,   0x1111, 0x1010, 0xdddd, 0xdddd, 0x5555, 4,    0
+    .hword 2,   0x1111, 0x5010, 0x5555, 0x5555, 0x1555, 7,    0
+    .hword 0,   0x0001, 0x0000, 0x0000, 0x0001, 0x0000, 8,    1
+
 synth_bass_hz:
-    .float 73.416, 58.270, 65.406, 55.000
-
+    .float 73.416, 58.270, 65.406, 55.000, 49.000, 55.000
 synth_chords:
-    .float 146.832, 174.614, 220.000, 329.628   // Dm9  (D3 F3 A3 E4)
-    .float 116.541, 146.832, 174.614, 220.000   // BbM7 (Bb2 D3 F3 A3)
-    .float 130.813, 164.814, 195.998, 293.665   // C6/9 (C3 E3 G3 D4)
-    .float 110.000, 130.813, 164.814, 195.998   // Am7  (A2 C3 E3 G3)
-
+    .float 146.832, 174.614, 220.000, 329.628   // Dm(add9)
+    .float 116.541, 146.832, 174.614, 220.000   // Bbmaj7
+    .float 130.813, 164.814, 195.998, 293.665   // C(add9)
+    .float 110.000, 130.813, 164.814, 195.998   // Am7
+    .float 146.832, 195.998, 233.082, 349.228   // Gm7
+    .float 110.000, 138.591, 164.814, 195.998   // A7
 synth_arp_pat:
-    .byte 0, 1, 2, 3, 2, 1, 3, 2
+    .byte 0, 1, 2, 1, 3, 2, 1, 2, 0, 2, 3, 1, 2, 1, 3, 2
 
-.p2align 2
-// 32-step heroic lead melody (8th notes across 4 bars)
+// Indices: rest, A4, Bb4, C5, C#5, D5, E5, F5, G5, A5, C6, D6.
 synth_lead_hz:
-    // Bar 0 (Dm): D5 - - F5 | A5 - G5 F5
-    .float 587.33, 0.0, 0.0, 698.46, 880.00, 0.0, 783.99, 698.46
-    // Bar 1 (Bb): F5 - - D5 | F5 - G5 A5
-    .float 698.46, 0.0, 0.0, 587.33, 698.46, 0.0, 783.99, 880.00
-    // Bar 2 (C):  G5 - - E5 | G5 - A5 C6
-    .float 783.99, 0.0, 0.0, 659.25, 783.99, 0.0, 880.00, 1046.50
-    // Bar 3 (Am): A5 - - G5 | E5 - D5 C5
-    .float 880.00, 0.0, 0.0, 783.99, 659.25, 0.0, 587.33, 523.25
+    .float 0, 440.0, 466.16, 523.25, 554.37, 587.33
+    .float 659.25, 698.46, 783.99, 880.0, 1046.50, 1174.66
+lead_phrases:
+    .byte 5, 0, 1, 0, 0, 5, 7, 0
+    .byte 8, 0, 7, 5, 0, 0, 2, 0
+    .byte 6, 0, 4, 0, 1, 0, 0, 0
+    .byte 7, 0, 5, 0, 9, 8, 7, 5
+    .byte 6, 0, 8, 0, 9, 0, 10, 0
+    .byte 5, 0, 1, 5, 7, 0, 9, 0
+    .byte 8, 0, 6, 8, 10, 0, 9, 8
+    .byte 5, 0, 0, 0, 0, 0, 0, 0
 
 // --- Japanese Torii Gate Vector Segments (7 strokes: ax, ay, bx, by) ---
 .p2align 2
@@ -3969,14 +4455,23 @@ wordmark_segs:
 // --- Verify Mode Constants & WAV Header (48kHz, 16-bit stereo, 40s) ---
 .p2align 2
 verify_frames:
-    .word 180, 660, 1140, 1680, 2190    // 3.0s, 11.0s, 19.0s, 28.0s, 36.5s
-
+    .word 180, 540, 900, 1260, 1680, 2100, 2340
+.p2align 4
 verify_names:
-    .asciz "act1_torii.ppm\0"           // 16 bytes each (padded)
+    .asciz "act1_torii.ppm"
+    .p2align 4
+    .asciz "crossing.ppm"
+    .p2align 4
     .asciz "act2_tunnel.ppm"
-    .asciz "act3_arena.ppm\0"
-    .asciz "act4_word.ppm\0\0"
-    .asciz "act5_outro.ppm\0"
+    .p2align 4
+    .asciz "act3_arena.ppm"
+    .p2align 4
+    .asciz "knot.ppm"
+    .p2align 4
+    .asciz "act4_word.ppm"
+    .p2align 4
+    .asciz "act5_outro.ppm"
+    .p2align 4
 
 wav_header_44:
     .ascii "RIFF"
@@ -3988,6 +4483,16 @@ wav_header_44:
     .hword PCM_STRIDE, 16               // blockAlign, bitsPerSample
     .ascii "data"
     .word  PCM_BYTES
+
+options:
+    .asciz "--2x", "--verify", "--wav", "--frames", "--help", ""
+usage:
+    .ascii "Usage: neondojo_intro [--2x | --verify | --wav | --frames | --help]\n"
+    .ascii "  --2x       Play in a 1280x720 point window\n"
+    .ascii "  --verify   Export stills and audio to the current directory\n"
+    .ascii "  --wav      Write neondojo_audio.wav only\n"
+    .ascii "  --frames   Stream raw 1280x720 BGRA at 60 fps to stdout\n"
+usage_end:
 
 // --- Objective-C Class, Selector & UI Strings ---
 str_NSApplication:          .asciz "NSApplication"
@@ -4005,6 +4510,7 @@ sel_center:                 .asciz "center"
 sel_contentView:            .asciz "contentView"
 sel_setWantsLayer:          .asciz "setWantsLayer:"
 sel_layer:                  .asciz "layer"
+sel_setContentsScale:       .asciz "setContentsScale:"
 sel_makeKeyAndOrderFront:   .asciz "makeKeyAndOrderFront:"
 sel_activate:               .asciz "activateIgnoringOtherApps:"
 sel_stringWithUTF8String:   .asciz "stringWithUTF8String:"
@@ -4017,7 +4523,14 @@ sel_isVisible:              .asciz "isVisible"
 sel_setContents:            .asciz "setContents:"
 sel_flush:                  .asciz "flush"
 str_wav_name:               .asciz "neondojo_audio.wav"
-str_ppm_hdr:                .ascii "P6\n640 360\n255\n"
+str_ppm_hdr:                .ascii "P6\n1280 720\n255\n"
 str_stat1:                  .ascii "synth_ms="
 str_stat2:                  .ascii " avg_frame_us="
 str_nl:                     .ascii "\n"
+
+// Let AppKit allocate a high-resolution backing store for this unbundled app.
+.section __TEXT,__info_plist
+    .ascii "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    .ascii "<plist version=\"1.0\"><dict>"
+    .ascii "<key>NSHighResolutionCapable</key><true/>"
+    .ascii "</dict></plist>\n"

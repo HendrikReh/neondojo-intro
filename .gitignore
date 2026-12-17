@@ -1,4 +1,7 @@
 /neondojo.o
 /neondojo_intro
 /act[1-5]_*.ppm
+/crossing.ppm
+/knot.ppm
 /neondojo_audio.wav
+/neondojo_intro.mp4

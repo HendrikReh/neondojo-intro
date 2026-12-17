@@ -24,9 +24,9 @@ ld -arch arm64 \
    -lobjc
 
 SIZE="$(stat -f%z "$INTRO")"
-echo "Built: $INTRO ($SIZE bytes / $LIMIT bytes max)"
-if [ "$SIZE" -gt "$LIMIT" ]; then
-    echo "ERROR: Binary exceeds 64 KiB!" >&2
+echo "Built: $INTRO ($SIZE bytes / $LIMIT byte limit)"
+if [ "$SIZE" -ge "$LIMIT" ]; then
+    echo "ERROR: Binary must be smaller than 64 KiB!" >&2
     exit 1
 fi
 otool -L "$INTRO"
