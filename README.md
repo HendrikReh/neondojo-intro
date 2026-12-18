@@ -1,6 +1,7 @@
 # NeonDojo
 
 [![Latest GitHub release](https://img.shields.io/github/v/release/HendrikReh/neondojo-intro?logo=github&color=ff77b0)](https://github.com/HendrikReh/neondojo-intro/releases/latest)
+[![Total GitHub release downloads](https://img.shields.io/github/downloads/HendrikReh/neondojo-intro/total?color=59e4fa)](https://github.com/HendrikReh/neondojo-intro/releases)
 [![macOS on Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-59e4fa?logo=apple&logoColor=white)](#build-and-play)
 [![Executable under 64 KiB](https://img.shields.io/badge/executable-%3C%2064%20KiB-ff77b0)](build.sh)
 [![Last commit](https://img.shields.io/github/last-commit/HendrikReh/neondojo-intro?color=59e4fa)](https://github.com/HendrikReh/neondojo-intro/commits/master/)
