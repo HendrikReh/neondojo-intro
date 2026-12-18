@@ -1,7 +1,8 @@
 # NeonDojo
 
 [![Latest GitHub release](https://img.shields.io/github/v/release/HendrikReh/neondojo-intro?logo=github&color=ff77b0)](https://github.com/HendrikReh/neondojo-intro/releases/latest)
-[![Total GitHub release downloads](https://img.shields.io/github/downloads/HendrikReh/neondojo-intro/total?color=59e4fa)](https://github.com/HendrikReh/neondojo-intro/releases)
+[![ZIP downloads](https://img.shields.io/github/downloads/HendrikReh/neondojo-intro/neondojo_intro.zip?displayAssetName=false&label=ZIP%20downloads&color=59e4fa)](https://github.com/HendrikReh/neondojo-intro/releases)
+[![MP4 downloads](https://img.shields.io/github/downloads/HendrikReh/neondojo-intro/NeonDojo-Retina.mp4?displayAssetName=false&label=MP4%20downloads&color=ff77b0)](https://github.com/HendrikReh/neondojo-intro/releases)
 [![macOS on Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-59e4fa?logo=apple&logoColor=white)](#build-and-play)
 [![Executable under 64 KiB](https://img.shields.io/badge/executable-%3C%2064%20KiB-ff77b0)](build.sh)
 [![Last commit](https://img.shields.io/github/last-commit/HendrikReh/neondojo-intro?color=59e4fa)](https://github.com/HendrikReh/neondojo-intro/commits/master/)
@@ -17,9 +18,7 @@ from line segments. Playback needs no external images, fonts, or audio files.
 ## Downloads
 
 - [**Apple Silicon executable (ZIP)**](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/neondojo_intro.zip) · 12.1 KiB · macOS 14 or later
-  [![ZIP downloads](https://img.shields.io/github/downloads/HendrikReh/neondojo-intro/neondojo_intro.zip?displayAssetName=false&label=ZIP%20downloads&color=59e4fa)](https://github.com/HendrikReh/neondojo-intro/releases)
 - [Full intro as MP4](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/NeonDojo-Retina.mp4) · 35.2 MiB · 720p at 60 fps with stereo audio
-  [![MP4 downloads](https://img.shields.io/github/downloads/HendrikReh/neondojo-intro/NeonDojo-Retina.mp4?displayAssetName=false&label=MP4%20downloads&color=ff77b0)](https://github.com/HendrikReh/neondojo-intro/releases)
 
 ### Run the downloaded executable
 
