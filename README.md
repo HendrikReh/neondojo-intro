@@ -17,7 +17,9 @@ from line segments. Playback needs no external images, fonts, or audio files.
 ## Downloads
 
 - [**Apple Silicon executable (ZIP)**](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/neondojo_intro.zip) · 12.1 KiB · macOS 14 or later
+  [![ZIP downloads](https://img.shields.io/github/downloads/HendrikReh/neondojo-intro/neondojo_intro.zip?displayAssetName=false&label=ZIP%20downloads&color=59e4fa)](https://github.com/HendrikReh/neondojo-intro/releases)
 - [Full intro as MP4](https://github.com/HendrikReh/neondojo-intro/releases/download/v1.0.0/NeonDojo-Retina.mp4) · 35.2 MiB · 720p at 60 fps with stereo audio
+  [![MP4 downloads](https://img.shields.io/github/downloads/HendrikReh/neondojo-intro/NeonDojo-Retina.mp4?displayAssetName=false&label=MP4%20downloads&color=ff77b0)](https://github.com/HendrikReh/neondojo-intro/releases)
 
 ### Run the downloaded executable
 
